@@ -119,3 +119,93 @@ def course_grades(course_id: int, db: Session = Depends(get_db), current_user: m
             "gpa": g.gpa
         })
     return result
+
+@router.post("/batch", response_model=schemas.GradeBatchResult)
+def batch_create_or_update_grades(data: schemas.GradeBatchInput, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+    if current_user.role not in ["teacher", "admin"]:
+        raise HTTPException(status_code=403, detail="仅教师或管理员可录入成绩")
+    course = db.query(models.Course).filter(models.Course.id == data.course_id).first()
+    if not course:
+        raise HTTPException(status_code=404, detail="课程不存在")
+    if current_user.role == "teacher" and course.teacher_id != current_user.id:
+        raise HTTPException(status_code=403, detail="只能录入自己所授课程的成绩")
+
+    warnings = []
+    success_count = 0
+    failed_count = 0
+
+    for item in data.items:
+        try:
+            enrollment = db.query(models.Enrollment).filter(
+                models.Enrollment.student_id == item.student_id,
+                models.Enrollment.course_id == data.course_id,
+                models.Enrollment.status.in_(["enrolled", "completed"])
+            ).first()
+            if not enrollment:
+                failed_count += 1
+                warnings.append(f"学生ID {item.student_id} 未选修此课程")
+                continue
+
+            out_of_range = False
+            student_name = ""
+            student = db.query(models.User).filter(models.User.id == item.student_id).first()
+            if student:
+                student_name = student.real_name or student.username
+
+            for score_type, score_val in [("平时", item.regular_score), ("期中", item.midterm_score), ("期末", item.final_score)]:
+                if score_val is not None:
+                    sv = float(score_val)
+                    if sv < 0 or sv > 100:
+                        out_of_range = True
+                        if not data.force_save:
+                            warnings.append(f"学生【{student_name}】的{score_type}成绩 {score_val} 超出0-100范围")
+
+            if out_of_range and not data.force_save:
+                failed_count += 1
+                continue
+
+            total = 0.0
+            count = 0
+            for s in [item.regular_score, item.midterm_score, item.final_score]:
+                if s is not None:
+                    total += float(s)
+                    count += 1
+            total_score = round(total / count, 2) if count > 0 else None
+            gpa = round(total_score / 10 - 5, 2) if total_score else None
+            if gpa and gpa < 0:
+                gpa = 0
+
+            grade = db.query(models.Grade).filter(
+                models.Grade.student_id == item.student_id,
+                models.Grade.course_id == data.course_id
+            ).first()
+            if grade:
+                grade.regular_score = item.regular_score
+                grade.midterm_score = item.midterm_score
+                grade.final_score = item.final_score
+                grade.total_score = total_score
+                grade.gpa = gpa
+            else:
+                grade = models.Grade(
+                    student_id=item.student_id,
+                    course_id=data.course_id,
+                    enrollment_id=enrollment.id,
+                    regular_score=item.regular_score,
+                    midterm_score=item.midterm_score,
+                    final_score=item.final_score,
+                    total_score=total_score,
+                    gpa=gpa
+                )
+                db.add(grade)
+            enrollment.status = "completed"
+            success_count += 1
+        except Exception as e:
+            failed_count += 1
+            warnings.append(f"学生ID {item.student_id} 处理失败: {str(e)}")
+
+    if warnings and not data.force_save:
+        db.rollback()
+        return schemas.GradeBatchResult(success=0, failed=len(data.items), warnings=warnings)
+
+    db.commit()
+    return schemas.GradeBatchResult(success=success_count, failed=failed_count, warnings=warnings)

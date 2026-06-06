@@ -106,6 +106,22 @@ class TranscriptOut(BaseModel):
     gpa: Decimal
     courses: List[TranscriptItem]
 
+class GradeBatchItem(BaseModel):
+    student_id: int
+    regular_score: Optional[Decimal] = None
+    midterm_score: Optional[Decimal] = None
+    final_score: Optional[Decimal] = None
+
+class GradeBatchInput(BaseModel):
+    course_id: int
+    items: List[GradeBatchItem]
+    force_save: bool = False
+
+class GradeBatchResult(BaseModel):
+    success: int
+    failed: int
+    warnings: List[str] = []
+
 class StatsOut(BaseModel):
     student_count: int
     teacher_count: int
